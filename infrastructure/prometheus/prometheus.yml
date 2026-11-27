@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: fog-south
+    static_configs:
+      - targets: ["south:8000"]
+  - job_name: fog-north
+    static_configs:
+      - targets: ["north:8000"]

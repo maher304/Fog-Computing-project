@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: fog
+      POSTGRES_USER: fog
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fog-dev-password}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fog -d fog"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  redis-south:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+  redis-north:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+  south:
+    build: .
+    command: ["python", "main.py"]
+    env_file: .env
+    environment:
+      NODE_ID: FOG-SOUTH
+      NODE_NAME: Fog South
+      NODE_REGION: SOUTH
+      NODE_PORT: 8000
+      REDIS_URL: redis://redis-south:6379/0
+      PEER_URLS: http://north:8000
+      PEER_TOKEN: ${PEER_TOKEN:-dev-peer-token-change-me}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
+      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
+      DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis-south: {condition: service_started}
+  north:
+    build: .
+    command: ["python", "main.py"]
+    env_file: .env
+    environment:
+      NODE_ID: FOG-NORTH
+      NODE_NAME: Fog North
+      NODE_REGION: NORTH
+      NODE_PORT: 8000
+      REDIS_URL: redis://redis-north:6379/0
+      PEER_URLS: http://south:8000
+      PEER_TOKEN: ${PEER_TOKEN:-dev-peer-token-change-me}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
+      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
+      DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
+    ports: ["8001:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis-north: {condition: service_started}
+  control-plane:
+    build: .
+    command: ["uvicorn", "registry:app", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
+      NODE_TIMEOUT_SECONDS: 15
+      REGISTRY_DB: /data/registry.db
+    volumes: ["registrydata:/data"]
+    ports: ["9000:9000"]
+volumes:
+  pgdata:
+  registrydata:
