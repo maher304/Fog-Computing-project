@@ -22,7 +22,11 @@ services:
     command: ["python", "main.py"]
     env_file: .env
     environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-false}
       NODE_ID: FOG-SOUTH
+      CACHE_TTL_SECONDS: "3600"
+      WARMUP_PRODUCTS: "P100,P200,P300,P500"
       NODE_NAME: Fog South
       NODE_REGION: SOUTH
       NODE_PORT: 8000
@@ -32,7 +36,7 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
       REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
       DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: {condition: service_healthy}
       redis-south: {condition: service_started}
@@ -41,7 +45,11 @@ services:
     command: ["python", "main.py"]
     env_file: .env
     environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-false}
       NODE_ID: FOG-NORTH
+      CACHE_TTL_SECONDS: "3600"
+      WARMUP_PRODUCTS: "P100,P200,P300,P400"
       NODE_NAME: Fog North
       NODE_REGION: NORTH
       NODE_PORT: 8000
@@ -51,7 +59,7 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
       REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
       DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
-    ports: ["8001:8000"]
+    ports: ["127.0.0.1:8001:8000"]
     depends_on:
       postgres: {condition: service_healthy}
       redis-north: {condition: service_started}
@@ -63,7 +71,7 @@ services:
       NODE_TIMEOUT_SECONDS: 15
       REGISTRY_DB: /data/registry.db
     volumes: ["registrydata:/data"]
-    ports: ["9000:9000"]
+    ports: ["127.0.0.1:9000:9000"]
 volumes:
   pgdata:
   registrydata:

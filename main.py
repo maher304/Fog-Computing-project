@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 load_dotenv()
 NODE_ID = os.getenv("NODE_ID", os.getenv("NODE_NAME", "FOG-SOUTH")).strip()
@@ -32,12 +32,16 @@ REGISTRY_URL = os.getenv("REGISTRY_URL", "").rstrip("/")
 REGISTRY_TOKEN = os.getenv("REGISTRY_TOKEN", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 DB_PATH = Path(os.getenv("SQLITE_PATH", str(Path(__file__).with_name("fog.db"))))
-CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "60"))
+
+CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))  # 1 heure
+WARMUP_PRODUCTS = [p.strip() for p in os.getenv("WARMUP_PRODUCTS", "").split(",") if p.strip()]
+
 PEER_TIMEOUT = float(os.getenv("PEER_TIMEOUT_SECONDS", "2"))
 HEARTBEAT_INTERVAL = float(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "5"))
 NODE_TIMEOUT = float(os.getenv("NODE_TIMEOUT_SECONDS", "15"))
 ROUTING_STRATEGY = os.getenv("ROUTING_STRATEGY", "LOCAL_FIRST").upper()
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
+ADMIN_AUTH_ENABLED = os.getenv("ADMIN_AUTH_ENABLED", "true" if ENVIRONMENT == "production" else "false").strip().lower() in {"1", "true", "yes", "on"}
 LOG = logging.getLogger("fog")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -47,8 +51,10 @@ except ImportError:
     redis = None
 try:
     import psycopg
+    from psycopg.rows import dict_row
 except ImportError:
     psycopg = None
+    dict_row = None
 
 metrics = {"requests": 0, "cache_hits": 0, "cache_misses": 0, "peer_requests": 0, "peer_failures": 0, "cloud_requests": 0, "active_requests": 0, "latency_ms_total": 0.0}
 cache_client = None
@@ -61,7 +67,7 @@ def db_connect():
     if DATABASE_URL:
         if psycopg is None:
             raise RuntimeError("Install psycopg[binary] to use DATABASE_URL")
-        return psycopg.connect(DATABASE_URL, row_factory=psycopg.rows.dict_row)
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
@@ -69,6 +75,11 @@ def db_connect():
 
 def initialize_database():
     with db_connect() as c:
+        # PostgreSQL's IF NOT EXISTS check and CREATE are not atomic across
+        # concurrent sessions. Hold a transaction-scoped lock until all DDL
+        # and seed inserts commit; every node uses this same lock key.
+        if DATABASE_URL:
+            c.execute("SELECT pg_advisory_xact_lock(%s)", (5066065822548190277,))
         c.execute("CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL CHECK(price>=0), stock INTEGER NOT NULL CHECK(stock>=0))")
         c.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, product_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>0), status TEXT NOT NULL DEFAULT 'NEW')")
         sample = [("P100", "Laptop", 1800, 5), ("P200", "Keyboard", 80, 12), ("P300", "Smartphone", 950, 7), ("P400", "Monitor", 320, 4), ("P500", "Mouse", 35, 20)]
@@ -86,8 +97,18 @@ def cache_get(key):
 
 def cache_set(key, value):
     if cache_client:
-        cache_client.setex(key, CACHE_TTL, json.dumps(value))
+        cache_client.setex(key, CACHE_TTL_SECONDS, json.dumps(value))
 
+def warm_cache():
+    if not cache_client:
+        return
+    for pid in WARMUP_PRODUCTS:
+        row = product_row(pid)
+        if row:
+            cache_set(f"product:{pid}", row)
+            LOG.info("Cache warm-up: product:%s loaded (node=%s)", pid, NODE_ID)
+        else:
+            LOG.warning("Cache warm-up: product %s not found in database", pid)
 
 def product_row(product_id):
     with db_connect() as c:
@@ -105,7 +126,35 @@ def require_token(actual, expected, label):
         raise HTTPException(status_code=401, detail=f"Invalid {label} credentials")
 
 
+def require_admin(request: Request):
+    if not ADMIN_AUTH_ENABLED:
+        # Startup validation restricts this mode to development.
+        return
+    value = request.headers.get("Authorization", "")
+    require_token(value[7:] if value.startswith("Bearer ") else "", ADMIN_TOKEN, "admin")
+
+
+async def invalidate_peer_caches(product_id: str):
+    """Ask configured peers to drop their copy; peer auth remains mandatory."""
+    outcomes = []
+    for peer in PEERS:
+        try:
+            async with httpx.AsyncClient(timeout=PEER_TIMEOUT) as client:
+                response = await client.post(
+                    peer + "/internal/cache/invalidate",
+                    json={"productId": product_id},
+                    headers={"Authorization": f"Bearer {PEER_TOKEN}"} if PEER_TOKEN else {},
+                )
+            response.raise_for_status()
+            outcomes.append({"peer": peer, "invalidated": True})
+        except httpx.HTTPError:
+            LOG.warning("Peer cache invalidation failed for %s at %s", product_id, peer)
+            outcomes.append({"peer": peer, "invalidated": False})
+    return outcomes
+
+
 class ProductInput(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"examples": [{"id": "P600", "name": "Fog Test Product", "price": 600, "stock": 10}]})
     id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     name: str = Field(min_length=1, max_length=200)
     price: float = Field(ge=0)
@@ -122,6 +171,10 @@ class PeerQuery(BaseModel):
     visitedNodes: list[str] = Field(max_length=8)
 
 
+class CacheInvalidation(BaseModel):
+    productId: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global cache_client
@@ -132,11 +185,15 @@ async def lifespan(app: FastAPI):
             raise RuntimeError("DATABASE_URL (central PostgreSQL) is required in production")
         if "*" in os.getenv("ALLOWED_HOSTS", "*") or "*" in os.getenv("CORS_ORIGINS", "*"):
             raise RuntimeError("Set restrictive ALLOWED_HOSTS and CORS_ORIGINS in production")
+    if not ADMIN_AUTH_ENABLED and ENVIRONMENT != "development":
+        raise RuntimeError("ADMIN_AUTH_ENABLED=false is allowed only in development")
     initialize_database()
     url = os.getenv("REDIS_URL", "")
+    
     if url and redis:
         cache_client = redis.Redis.from_url(url, decode_responses=True, socket_connect_timeout=2)
         cache_client.ping()
+        warm_cache()
     elif url:
         LOG.warning("REDIS_URL set but redis package unavailable; caching disabled")
     yield
@@ -176,7 +233,12 @@ def health():
     return {"nodeId": NODE_ID, "status": "ONLINE", "redis": bool(cache_client), "database": "postgresql" if DATABASE_URL else "sqlite-development"}
 
 
-@app.get("/api/products")
+@app.get(
+    "/api/products",
+    summary="List products",
+    description="Lists products from the authoritative database. No authentication is required.",
+    responses={200: {"description": "Products returned successfully"}},
+)
 def list_products():
     return {"nodeId": NODE_ID, "products": db_products()}
 
@@ -232,7 +294,12 @@ async def retrieve(product_id: str, request_id: str):
     return None, "NOT_FOUND", None
 
 
-@app.get("/api/products/{product_id}")
+@app.get(
+    "/api/products/{product_id}",
+    summary="Get a product",
+    description="Cache-aside lookup: local Redis, eligible peers, then the authoritative database. No authentication is required.",
+    responses={200: {"description": "Product and actual response source"}, 404: {"description": "Product not found"}},
+)
 async def get_product(product_id: str, request: Request):
     rid = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     product, source, peer = await retrieve(product_id, rid)
@@ -252,27 +319,63 @@ async def peer_query(body: PeerQuery, authorization: Optional[str] = Header(defa
     return {"found": bool(product), "nodeId": NODE_ID, "requestId": body.requestId, "product": product}
 
 
-@app.post("/api/products", status_code=201)
-def create_product(product: ProductInput, authorization: Optional[str] = Header(default=None)):
-    require_token(authorization[7:] if authorization and authorization.startswith("Bearer ") else "", ADMIN_TOKEN, "admin")
+@app.post(
+    "/api/products",
+    status_code=201,
+    summary="Create a product",
+    description="Creates or replaces the product in PostgreSQL and warms this node's Redis cache. In development, ADMIN_AUTH_ENABLED=false permits direct Swagger use without a token. In secured environments, send a Bearer ADMIN_TOKEN.",
+    response_description="Created product, local cache result, and peer invalidation results",
+    responses={201: {"description": "Product persisted and local cache populated"}, 401: {"description": "Administrative authentication required when enabled"}, 422: {"description": "Product validation failed"}},
+)
+async def create_product(product: ProductInput, request: Request):
+    require_admin(request)
     with db_connect() as c:
         q = "%s" if DATABASE_URL else "?"
         c.execute(f"INSERT INTO products(id,name,price,stock) VALUES ({q},{q},{q},{q}) ON CONFLICT(id) DO UPDATE SET name=excluded.name,price=excluded.price,stock=excluded.stock", tuple(product.model_dump().values()))
-    if cache_client: cache_client.delete(f"product:{product.id}")
-    return {"nodeId": NODE_ID, "product": product.model_dump()}
+    cache_set(f"product:{product.id}", product.model_dump())
+    invalidation = await invalidate_peer_caches(product.id)
+    return {"nodeId": NODE_ID, "product": product.model_dump(), "localCache": "UPDATED" if cache_client else "DISABLED", "peerCacheInvalidation": invalidation}
 
 
-@app.put("/api/products/{product_id}")
-def update_product(product_id: str, product: ProductInput, authorization: Optional[str] = Header(default=None)):
+@app.put(
+    "/api/products/{product_id}",
+    summary="Update a product",
+    description="Updates an existing product in PostgreSQL, refreshes this node's Redis entry, and invalidates configured peer copies. Development Swagger use requires no admin token when ADMIN_AUTH_ENABLED=false.",
+    responses={200: {"description": "Updated product and cache synchronization results"}, 401: {"description": "Administrative authentication required when enabled"}, 404: {"description": "Product does not exist"}, 422: {"description": "Product validation failed"}},
+)
+async def update_product(product_id: str, product: ProductInput, request: Request):
     if product.id != product_id: raise HTTPException(400, "Path and body product IDs must match")
-    return create_product(product, authorization)
+    require_admin(request)
+    if not product_row(product_id): raise HTTPException(404, "Product not found")
+    with db_connect() as c:
+        q = "%s" if DATABASE_URL else "?"
+        c.execute(f"UPDATE products SET name={q},price={q},stock={q} WHERE id={q}", (product.name, product.price, product.stock, product_id))
+    cache_set(f"product:{product.id}", product.model_dump())
+    invalidation = await invalidate_peer_caches(product.id)
+    return {"nodeId": NODE_ID, "product": product.model_dump(), "localCache": "UPDATED" if cache_client else "DISABLED", "peerCacheInvalidation": invalidation}
 
 
-@app.delete("/api/products/{product_id}", status_code=204)
-def delete_product(product_id: str, authorization: Optional[str] = Header(default=None)):
-    require_token(authorization[7:] if authorization and authorization.startswith("Bearer ") else "", ADMIN_TOKEN, "admin")
+@app.delete(
+    "/api/products/{product_id}",
+    summary="Delete a product",
+    description="Deletes the product from PostgreSQL and removes cached copies on this node and configured peers. Development Swagger use requires no admin token when ADMIN_AUTH_ENABLED=false.",
+    response_description="Deletion result and cache invalidation status",
+    responses={200: {"description": "Product deleted and cache invalidation attempted"}, 401: {"description": "Administrative authentication required when enabled"}, 404: {"description": "Product does not exist"}},
+)
+async def delete_product(product_id: str, request: Request):
+    require_admin(request)
+    if not product_row(product_id): raise HTTPException(404, "Product not found")
     with db_connect() as c: c.execute(f"DELETE FROM products WHERE id={'%s' if DATABASE_URL else '?' }", (product_id,))
     if cache_client: cache_client.delete(f"product:{product_id}")
+    invalidation = await invalidate_peer_caches(product_id)
+    return {"deleted": True, "productId": product_id, "localCache": "INVALIDATED" if cache_client else "DISABLED", "peerCacheInvalidation": invalidation}
+
+
+@app.post("/internal/cache/invalidate", include_in_schema=False)
+def invalidate_local_cache(body: CacheInvalidation, authorization: Optional[str] = Header(default=None)):
+    require_token(authorization[7:] if authorization and authorization.startswith("Bearer ") else "", PEER_TOKEN, "peer")
+    removed = cache_client.delete(f"product:{body.productId}") if cache_client else 0
+    return {"invalidated": True, "productId": body.productId, "removed": bool(removed)}
 
 
 @app.get("/api/orders")

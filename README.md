@@ -5,8 +5,8 @@ One Python/FastAPI codebase runs as any node; identity and peer endpoints come f
 ## What is implemented
 
 - Configurable node ID, name, region, endpoint, port and comma-separated peer list.
-- Product and order read APIs; product writes require an admin bearer token.
-- Redis cache (`product:<id>`, configurable TTL) and cache source in product responses.
+- Product and order read APIs; product CRUD is token-free in development when `ADMIN_AUTH_ENABLED=false`.
+- Redis cache (`product:<id>`, configurable TTL); writes immediately fill/update the local cache and authenticated peer calls invalidate remote copies.
 - Authenticated `/internal/peer/query`, request IDs, input validation, hop/visited-node bounds, peer timeout and a short circuit breaker.
 - PostgreSQL support through `DATABASE_URL`; SQLite remains the zero-install development fallback.
 - Separate heartbeat registry (`registry.py`) with online/offline timeout.
@@ -15,13 +15,15 @@ One Python/FastAPI codebase runs as any node; identity and peer endpoints come f
 
 ## Quick start: Windows / Docker Desktop
 
-Install Docker Desktop with its WSL2 backend, copy `.env.example` to `.env`, and set non-empty `PEER_TOKEN`, `ADMIN_TOKEN` and `REGISTRY_TOKEN`. Values in the example are placeholders for local development only. Run:
+Install Docker Desktop with its WSL2 backend, copy `.env.example` to `.env`, and set non-empty `PEER_TOKEN` and `REGISTRY_TOKEN`. `ENVIRONMENT=development` and `ADMIN_AUTH_ENABLED=false` allow product CRUD from Swagger without an admin token. The Compose ports bind to localhost only so this open development API is not exposed to the network. Do not deploy these development settings to an Internet-facing host. Run:
 
 ```powershell
 docker compose up --build
 ```
 
-South listens on `http://localhost:8000`, North on `http://localhost:8001`, and the registry on `http://localhost:9000`. Product `P100` is in the seed catalog. Product requests include `source` (`LOCAL_CACHE`, `LOCAL_SERVICE`, `PEER`, or `CLOUD`) and `requestId`.
+South Swagger is at `http://localhost:8000/docs`, North Swagger is at `http://localhost:8001/docs`, and the registry is at `http://localhost:9000`. Product `P100` is in the seed catalog. Product requests include `source` (`LOCAL_CACHE`, `LOCAL_SERVICE`, `PEER`, or `CLOUD`) and `requestId`.
+
+For development deployments, the CRUD endpoints work in Swagger with no `Authorization` header. In other environments, set `ADMIN_AUTH_ENABLED=true` and configure a strong `ADMIN_TOKEN`. The app refuses to start if administrative auth is disabled outside development. Peer requests and cache invalidation always require `PEER_TOKEN`, independent of the CRUD setting.
 
 To run a single node without Docker, create a venv, install `requirements.txt`, set `NODE_ID`, `NODE_NAME`, `NODE_REGION`, `PEER_URLS`, and `PEER_TOKEN`, then run `python -m uvicorn main:app --host 0.0.0.0 --port 8000`. Without `DATABASE_URL` and `REDIS_URL`, SQLite and no-op caching are used for development.
 
@@ -42,10 +44,12 @@ The included Compose file is a **single-machine development topology**. For the 
 ```powershell
 Invoke-RestMethod http://localhost:8000/health
 Invoke-RestMethod http://localhost:8000/api/products/P100
-Invoke-RestMethod http://localhost:8000/api/products/P100  # should report LOCAL_CACHE with Redis enabled
+$product = @{ id = 'P600'; name = 'Fog Test Product'; price = 600; stock = 10 } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/api/products -ContentType 'application/json' -Body $product
+Invoke-RestMethod http://localhost:8000/api/products/P600 # should report LOCAL_CACHE with Redis enabled
+Invoke-RestMethod -Method Put -Uri http://localhost:8000/api/products/P600 -ContentType 'application/json' -Body ($product -replace '600','650')
+Invoke-RestMethod -Method Delete -Uri http://localhost:8000/api/products/P600
 Invoke-RestMethod http://localhost:8000/metrics
-$headers = @{ Authorization = 'Bearer your-admin-token' }
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/api/products -Headers $headers -ContentType 'application/json' -Body '{"id":"PX","name":"Demo","price":12.5,"stock":3}'
 ```
 
 To demonstrate peer lookup, use separate node catalogs and a peer-only deployment (the current shared PostgreSQL catalog intentionally makes authoritative products visible to both nodes). If a peer is stopped, requests time out quickly; after repeated failures it is held out of routing briefly and lookup falls back. Recovery is automatic after circuit expiry.
@@ -58,7 +62,7 @@ See `.env.example`. Important settings: `NODE_ID`, `NODE_NAME`, `NODE_REGION`, `
 
 The registry accepts heartbeat payloads and marks nodes offline after `NODE_TIMEOUT_SECONDS`; the `/internal/heartbeat` route is available to invoke, but an automatic periodic heartbeat worker is not yet implemented. CPU/memory values are not sampled. Metrics currently cover requests, cache, peer/cloud counters, active requests, and aggregate latency; request latency histogram buckets and per-peer dimensions are future work. Peer query doesn't forward onward, which prevents loops. A shared authoritative PostgreSQL catalog means product lookups can resolve locally before needing a peer; use separate local catalogs to measure peer retrieval. Cloud fallback is the configured central PostgreSQL lookup, not a separately routed cloud API.
 
-Redis holds disposable product copies and must not be treated as source of truth. Writes invalidate the local key, but there is no cross-node invalidation; TTL bounds stale reads. PostgreSQL is authoritative. Registry persistence is SQLite and is a single-control-plane failure point. TLS termination, certificate automation, Grafana dashboard, React UI, full CRUD for orders, migration versioning, richer failure/recovery scenarios and full k6 workload matrix are not included yet. Do not infer performance improvements until you run controlled benchmarks.
+Redis holds disposable product copies and must not be treated as source of truth. Product writes populate/update local Redis and send authenticated invalidations to configured peers; failed peer invalidations are returned in the write response and TTL bounds stale copies. PostgreSQL is authoritative. Registry persistence is SQLite and is a single-control-plane failure point. TLS termination, certificate automation, Grafana dashboard, React UI, full CRUD for orders, migration versioning, richer failure/recovery scenarios and full k6 workload matrix are not included yet. Do not infer performance improvements until you run controlled benchmarks.
 
 ## Tests
 
