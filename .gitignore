@@ -2,5 +2,7 @@
 __pycache__/
 *.db
 .env
+!.env.example
+!.env.example.*
 *.py[cod]
 .pytest_cache/

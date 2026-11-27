@@ -1,77 +1,118 @@
 services:
   postgres:
     image: postgres:16-alpine
+    profiles: ["south"]
     environment:
       POSTGRES_DB: fog
       POSTGRES_USER: fog
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fog-dev-password}
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fog -d fog"]
       interval: 5s
       timeout: 3s
       retries: 15
+
   redis-south:
     image: redis:7-alpine
+    profiles: ["south"]
     command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
-  redis-north:
-    image: redis:7-alpine
-    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
   south:
     build: .
+    profiles: ["south"]
     command: ["python", "main.py"]
-    env_file: .env
+    restart: unless-stopped
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-false}
-      NODE_ID: FOG-SOUTH
-      CACHE_TTL_SECONDS: "3600"
-      WARMUP_PRODUCTS: "P100,P200,P300,P500"
-      NODE_NAME: Fog South
-      NODE_REGION: SOUTH
-      NODE_PORT: 8000
+      NODE_ID: ${NODE_ID:-FOG-SOUTH}
+      NODE_NAME: ${NODE_NAME:-Fog South}
+      NODE_REGION: ${NODE_REGION:-SOUTH}
+      NODE_PORT: ${NODE_PORT:-8000}
+      NODE_ENDPOINT: "http://${SOUTH_IP:?SOUTH_IP est requis pour south}:8000"
+      PEER_URLS: "http://${NORTH_IP:?NORTH_IP est requis pour south}:8001"
       REDIS_URL: redis://redis-south:6379/0
-      PEER_URLS: http://north:8000
+      DATABASE_URL: "postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog"
+      REGISTRY_URL: http://control-plane:9000
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+      WARMUP_PRODUCTS: ${WARMUP_PRODUCTS:-P100,P200,P300}
+      PEER_TIMEOUT_SECONDS: ${PEER_TIMEOUT_SECONDS:-2}
+      HEARTBEAT_INTERVAL_SECONDS: ${HEARTBEAT_INTERVAL_SECONDS:-5}
+      NODE_TIMEOUT_SECONDS: ${NODE_TIMEOUT_SECONDS:-15}
+      ROUTING_STRATEGY: ${ROUTING_STRATEGY:-LOCAL_FIRST}
+      LOAD_BALANCER: ${LOAD_BALANCER:-round_robin}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       PEER_TOKEN: ${PEER_TOKEN:-dev-peer-token-change-me}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
       REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
-      DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
-    ports: ["127.0.0.1:8000:8000"]
+    ports:
+      - "8000:8000"
     depends_on:
-      postgres: {condition: service_healthy}
-      redis-south: {condition: service_started}
-  north:
-    build: .
-    command: ["python", "main.py"]
-    env_file: .env
-    environment:
-      ENVIRONMENT: ${ENVIRONMENT:-development}
-      ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-false}
-      NODE_ID: FOG-NORTH
-      CACHE_TTL_SECONDS: "3600"
-      WARMUP_PRODUCTS: "P100,P200,P300,P400"
-      NODE_NAME: Fog North
-      NODE_REGION: NORTH
-      NODE_PORT: 8000
-      REDIS_URL: redis://redis-north:6379/0
-      PEER_URLS: http://south:8000
-      PEER_TOKEN: ${PEER_TOKEN:-dev-peer-token-change-me}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
-      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
-      DATABASE_URL: postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@postgres:5432/fog
-    ports: ["127.0.0.1:8001:8000"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      redis-north: {condition: service_started}
+      postgres:
+        condition: service_healthy
+      redis-south:
+        condition: service_started
+
   control-plane:
     build: .
+    profiles: ["south"]
     command: ["uvicorn", "registry:app", "--host", "0.0.0.0", "--port", "9000"]
     environment:
       REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
-      NODE_TIMEOUT_SECONDS: 15
+      NODE_TIMEOUT_SECONDS: ${NODE_TIMEOUT_SECONDS:-15}
       REGISTRY_DB: /data/registry.db
-    volumes: ["registrydata:/data"]
-    ports: ["127.0.0.1:9000:9000"]
+    volumes:
+      - registrydata:/data
+    ports:
+      - "9000:9000"
+
+  redis-north:
+    image: redis:7-alpine
+    profiles: ["north"]
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+  north:
+    build: .
+    profiles: ["north"]
+    command: ["python", "main.py"]
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ADMIN_AUTH_ENABLED: ${ADMIN_AUTH_ENABLED:-false}
+      NODE_ID: ${NODE_ID:-FOG-NORTH}
+      NODE_NAME: ${NODE_NAME:-Fog North}
+      NODE_REGION: ${NODE_REGION:-NORTH}
+      NODE_PORT: ${NODE_PORT:-8000}
+      NODE_ENDPOINT: "http://${NORTH_IP:?NORTH_IP est requis pour north}:8001"
+      PEER_URLS: "http://${SOUTH_IP:?SOUTH_IP est requis pour north}:8000"
+      REDIS_URL: redis://redis-north:6379/0
+      DATABASE_URL: "postgresql://fog:${POSTGRES_PASSWORD:-fog-dev-password}@${SOUTH_IP:?SOUTH_IP est requis pour PostgreSQL}:5432/fog"
+      REGISTRY_URL: "http://${SOUTH_IP:?SOUTH_IP est requis pour le Control Plane}:9000"
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+      WARMUP_PRODUCTS: ${WARMUP_PRODUCTS:-P400,P500}
+      PEER_TIMEOUT_SECONDS: ${PEER_TIMEOUT_SECONDS:-2}
+      HEARTBEAT_INTERVAL_SECONDS: ${HEARTBEAT_INTERVAL_SECONDS:-5}
+      NODE_TIMEOUT_SECONDS: ${NODE_TIMEOUT_SECONDS:-15}
+      ROUTING_STRATEGY: ${ROUTING_STRATEGY:-LOCAL_FIRST}
+      LOAD_BALANCER: ${LOAD_BALANCER:-round_robin}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      PEER_TOKEN: ${PEER_TOKEN:-dev-peer-token-change-me}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
+      REGISTRY_TOKEN: ${REGISTRY_TOKEN:-dev-registry-token}
+    ports:
+      - "8001:8000"
+    depends_on:
+      redis-north:
+        condition: service_started
+
 volumes:
   pgdata:
   registrydata:

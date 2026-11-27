@@ -1,0 +1,61 @@
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: fog
+      POSTGRES_USER: fog
+      POSTGRES_PASSWORD: fog-dev-password
+    volumes:
+      - south_pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fog -d fog"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis-south:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+  south:
+    build: .
+    command: ["python", "main.py"]
+    env_file:
+      - deployment/south/.env
+    environment:
+      NODE_ID: FOG-SOUTH
+      NODE_NAME: Fog South
+      NODE_REGION: SOUTH
+      NODE_PORT: 8000
+      NODE_ENDPOINT: http://192.168.1.53:8000
+      PEER_URLS: http://192.168.1.7:8000
+      REGISTRY_URL: http://control-plane:9000
+      DATABASE_URL: postgresql://fog:fog-dev-password@postgres:5432/fog
+      REDIS_URL: redis://redis-south:6379/0
+      WARMUP_PRODUCTS: P100,P200,P300,P500
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-south:
+        condition: service_started
+
+  control-plane:
+    build: .
+    command: ["uvicorn", "registry:app", "--host", "0.0.0.0", "--port", "9000"]
+    env_file:
+      - deployment/south/.env
+    environment:
+      REGISTRY_DB: /data/registry.db
+    volumes:
+      - registrydata:/data
+    ports:
+      - "9000:9000"
+
+volumes:
+  south_pgdata:
+  registrydata:
