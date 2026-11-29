@@ -31,6 +31,29 @@ To run a single node without Docker, create a venv, install `requirements.txt`, 
 
 Clone the same repository on both PCs. Establish a private Tailscale or WireGuard network and verify each machine can reach the other's VPN name/address on TCP 8000. Do not expose the node port to the public Internet. Configure `.env` independently from the templates in `deployment/south` and `deployment/north`:
 
+### Tester le rôle SOUTH ou NORTH avec Docker Compose
+
+Sur chaque machine, choisissez le rôle voulu et clonez le dépôt dans un dossier correspondant. Utilisez **une seule** des commandes `git clone` ci-dessous :
+
+```powershell
+# Pour tester le rôle SOUTH
+git clone https://github.com/maher304/Fog-Computing-project.git fog-test-south
+Set-Location fog-test-south
+Copy-Item .env.example.south .env
+docker compose up --build -d
+```
+
+Ou, pour tester le rôle NORTH :
+
+```powershell
+git clone https://github.com/maher304/Fog-Computing-project.git fog-test-north
+Set-Location fog-test-north
+Copy-Item .env.example.north .env
+docker compose up --build -d
+```
+
+Avant de démarrer, renseignez dans `.env` les adresses IP LAN ou Tailscale demandées par le modèle choisi. Les étapes sont les mêmes sur les deux machines; le fichier `.env` sélectionne le profil Compose correspondant. Pour arrêter les conteneurs sans supprimer les données, utilisez `docker compose down` (n'ajoutez pas `-v`).
+
 - South: `NODE_ID=FOG-SOUTH`, `NODE_REGION=SOUTH`, and `PEER_URLS=https://<north-vpn-host>`.
 - North: `NODE_ID=FOG-NORTH`, `NODE_REGION=NORTH`, and `PEER_URLS=https://<south-vpn-host>`.
 - Use the same strong random `PEER_TOKEN` on both nodes. Set distinct admin and registry tokens as appropriate.
