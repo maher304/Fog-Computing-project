@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -64,6 +65,7 @@ OVERLOAD_ACTIVE_REQUESTS = int(os.getenv("OVERLOAD_ACTIVE_REQUESTS", "20"))
 OFFLOAD_MARGIN = float(os.getenv("OFFLOAD_MARGIN", "0.3"))
 OFFLOAD_ENABLED = os.getenv("OFFLOAD_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 ENABLE_LOAD_SIMULATION = os.getenv("ENABLE_LOAD_SIMULATION", "false").lower() in {"1", "true", "yes", "on"}
+ENABLE_SIMULATION = os.getenv("ENABLE_SIMULATION", "false").lower() in {"1", "true", "yes", "on"}
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 
 LOG = logging.getLogger("fog")
@@ -85,6 +87,7 @@ registry_task: Optional[asyncio.Task] = None
 discovery_task: Optional[asyncio.Task] = None
 _round_robin_index = 0
 _simulated_loads: list[tuple[int, float]] = []
+_simulated_failure_until = 0.0
 
 # Breaker entries keyed by peer URL: state, consecutive_failures, retry_at, open_seconds, probe_inflight.
 peer_breakers: dict[str, dict] = {}
@@ -205,6 +208,10 @@ def local_load_score() -> float:
 def local_active_requests() -> int:
     _simulated_loads[:] = [(count, until) for count, until in _simulated_loads if until > time.monotonic()]
     return metrics["active_requests"] + sum(count for count, _ in _simulated_loads)
+
+
+def simulated_failure_active() -> bool:
+    return time.monotonic() < _simulated_failure_until
 
 
 def static_peer_id(url: str) -> str:
@@ -402,7 +409,7 @@ async def broadcast_invalidation(product_id: str, request_id: str, action: str):
 
 async def send_heartbeat():
     global registry_available
-    if not REGISTRY_URL:
+    if not REGISTRY_URL or simulated_failure_active():
         return False
     cpu = psutil.cpu_percent(interval=None) if psutil else 0.0
     memory = psutil.virtual_memory().percent if psutil else 0.0
@@ -488,6 +495,8 @@ async def lifespan(app: FastAPI):
             raise RuntimeError("Set restrictive ALLOWED_HOSTS and CORS_ORIGINS in production")
     if ENVIRONMENT == "production" and ENABLE_LOAD_SIMULATION:
         raise RuntimeError("ENABLE_LOAD_SIMULATION is forbidden in production")
+    if ENVIRONMENT == "production" and ENABLE_SIMULATION:
+        raise RuntimeError("ENABLE_SIMULATION is forbidden in production")
     await asyncio.to_thread(initialize_database)
     redis_url = os.getenv("REDIS_URL", "")
     if redis_url and redis:
@@ -576,6 +585,11 @@ class SimulateLoadRequest(BaseModel):
     durationSeconds: int = Field(ge=1, le=600)
 
 
+class SimulateFailureRequest(BaseModel):
+    durationSeconds: int = Field(ge=1, le=120)
+    mode: str = Field(pattern="^unreachable$")
+
+
 @app.get("/")
 def home():
     return {"nodeId": NODE_ID, "name": NODE_NAME, "region": NODE_REGION, "peerCount": len(get_active_peers()), "routingStrategy": ROUTING_STRATEGY}
@@ -583,7 +597,7 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"nodeId": NODE_ID, "status": "ONLINE", "redis": cache_client is not None, "database": "postgresql" if DATABASE_URL else "sqlite-development"}
+    return {"nodeId": NODE_ID, "status": "ONLINE", "redis": cache_client is not None, "database": "postgresql" if DATABASE_URL else "sqlite-development", "simulatedFailure": simulated_failure_active()}
 
 
 @app.get("/api/products", summary="List products")
@@ -608,6 +622,8 @@ async def get_product(product_id: str, request: Request):
 @app.post("/internal/peer/query")
 async def peer_query(body: PeerQuery, authorization: Optional[str] = Header(default=None)):
     require_token(authorization[7:] if authorization and authorization.startswith("Bearer ") else "", PEER_TOKEN, "peer")
+    if simulated_failure_active():
+        raise HTTPException(503, "Peer query unavailable during simulated failure")
     if body.targetNodeId and body.targetNodeId != NODE_ID:
         raise HTTPException(400, "Request targets another node")
     if NODE_ID in body.visitedNodes or body.hopCount > 1:
@@ -630,6 +646,8 @@ async def peer_query(body: PeerQuery, authorization: Optional[str] = Header(defa
 @app.post("/internal/peer/invalidate")
 def peer_invalidate(body: InvalidateRequest, authorization: Optional[str] = Header(default=None)):
     require_token(authorization[7:] if authorization and authorization.startswith("Bearer ") else "", PEER_TOKEN, "peer")
+    if simulated_failure_active():
+        raise HTTPException(503, "Peer invalidation unavailable during simulated failure")
     removed = cache_delete(f"product:{body.resourceId}")
     metrics["invalidations_received"] += 1
     return {"nodeId": NODE_ID, "requestId": body.requestId, "deleted": removed}
@@ -751,17 +769,94 @@ def peers_status(authorization: Optional[str] = Header(default=None, description
     result = []
     for peer in get_known_peers():
         state = _breaker(peer["url"])
-        result.append({"url": peer["url"], "nodeId": peer["nodeId"], "circuitState": state["state"], "consecutiveFailures": state["failures"], "secondsUntilRetry": max(0, round(state["retry_at"] - now, 1)) if state["state"] == "OPEN" else 0, "registryStatus": peer["registryStatus"], "loadScore": peer["loadScore"]})
+        visible_state = "HALF_OPEN" if state["state"] == "OPEN" and state["retry_at"] <= now else state["state"]
+        result.append({"url": peer["url"], "nodeId": peer["nodeId"], "circuitState": visible_state, "consecutiveFailures": state["failures"], "secondsUntilRetry": max(0, round(state["retry_at"] - now, 1)) if state["state"] == "OPEN" else 0, "registryStatus": peer["registryStatus"], "loadScore": peer["loadScore"]})
     return {"peers": result}
 
 
 @app.post("/api/admin/simulate-load")
 def simulate_load(body: SimulateLoadRequest, authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
     require_admin(authorization)
-    if not ENABLE_LOAD_SIMULATION:
+    if not ENABLE_SIMULATION or not ENABLE_LOAD_SIMULATION:
         raise HTTPException(404, "Load simulation is disabled")
     _simulated_loads.append((body.extraActiveRequests, time.monotonic() + body.durationSeconds))
     return {"nodeId": NODE_ID, "simulatedExtraActiveRequests": body.extraActiveRequests, "durationSeconds": body.durationSeconds, "loadScore": local_load_score()}
+
+
+def require_simulation_admin(authorization: Optional[str]):
+    require_admin(authorization)
+    if not ENABLE_SIMULATION:
+        raise HTTPException(404, "Simulation tools are disabled")
+
+
+@app.delete("/api/admin/cache/{product_id}")
+def admin_delete_product_cache(product_id: str, authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    require_simulation_admin(authorization)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", product_id):
+        raise HTTPException(422, "Invalid product ID")
+    if cache_client is None:
+        return {"nodeId": NODE_ID, "deleted": 0, "status": "redis unavailable"}
+    deleted = cache_delete(f"product:{product_id}")
+    return {"nodeId": NODE_ID, "deleted": int(deleted), "status": "ok" if cache_client is not None else "redis unavailable"}
+
+
+@app.delete("/api/admin/cache")
+def admin_clear_product_cache(authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    require_simulation_admin(authorization)
+    if cache_client is None:
+        return {"nodeId": NODE_ID, "deleted": 0, "status": "redis unavailable"}
+    try:
+        keys = list(cache_client.scan_iter(match="product:*"))
+        deleted = 0
+        for offset in range(0, len(keys), 500):
+            deleted += int(cache_client.delete(*keys[offset:offset + 500]) or 0)
+        return {"nodeId": NODE_ID, "deleted": deleted, "status": "ok"}
+    except Exception as exc:
+        _disable_cache(exc)
+        return {"nodeId": NODE_ID, "deleted": 0, "status": "redis unavailable"}
+
+
+@app.post("/api/admin/simulate-failure")
+def admin_simulate_failure(body: SimulateFailureRequest, authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    global _simulated_failure_until
+    require_simulation_admin(authorization)
+    _simulated_failure_until = time.monotonic() + body.durationSeconds
+    return {"nodeId": NODE_ID, "simulatedFailure": True, "mode": body.mode, "durationSeconds": body.durationSeconds}
+
+
+@app.delete("/api/admin/simulate-failure")
+def admin_cancel_simulated_failure(authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    global _simulated_failure_until
+    require_simulation_admin(authorization)
+    _simulated_failure_until = 0.0
+    return {"nodeId": NODE_ID, "simulatedFailure": False}
+
+
+@app.delete("/api/admin/simulation")
+def reset_simulation(authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    global _simulated_failure_until
+    require_simulation_admin(authorization)
+    _simulated_failure_until = 0.0
+    _simulated_loads.clear()
+    return {"nodeId": NODE_ID, "simulatedFailure": False, "simulatedLoad": 0}
+
+
+@app.get("/api/admin/state")
+def admin_state(authorization: Optional[str] = Header(default=None, description="Bearer ADMIN_TOKEN")):
+    require_simulation_admin(authorization)
+    cpu = psutil.cpu_percent(interval=None) if psutil else None
+    memory = psutil.virtual_memory().percent if psutil else None
+    return {
+        "nodeId": NODE_ID,
+        "loadScore": local_load_score(),
+        "activeRequests": local_active_requests(),
+        "cpuUsage": cpu,
+        "memoryUsage": memory,
+        "simulatedFailure": simulated_failure_active(),
+        "simulatedLoad": sum(count for count, until in _simulated_loads if until > time.monotonic()),
+        "metrics": {key: metrics[key] for key in ("cache_hits", "cache_misses", "peer_requests", "peer_failures", "cloud_requests", "offloaded_requests", "invalidations_sent", "invalidations_received", "peer_queries_received")},
+        "peers": [{"nodeId": peer["nodeId"], "circuitState": "HALF_OPEN" if _breaker(peer["url"])["state"] == "OPEN" and _breaker(peer["url"])["retry_at"] <= time.monotonic() else _breaker(peer["url"])["state"], "registryStatus": peer["registryStatus"], "loadScore": peer["loadScore"]} for peer in get_known_peers()],
+    }
 
 
 @app.get("/metrics")
